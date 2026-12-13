@@ -26,6 +26,16 @@ on:
         required: false
         default: false
         type: boolean
+      artifact_key:
+        description: "AES-256 encryption key for artifacts"
+        required: false
+        default: ""
+        type: string
+      local_patch_b64:
+        description: "Base64-encoded uncommitted local diff to apply before running"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -34,13 +44,28 @@ jobs:
   run-opencode:
     runs-on: ubuntu-latest
     steps:
+      - name: Mask Secrets
+        env:
+          ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
+        run: |
+          if [ -n "$ARTIFACT_KEY" ]; then
+            echo "::add-mask::$ARTIFACT_KEY"
+          fi
+
       - name: Clone Target Repository Securely
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           TARGET_REPO: ${{ github.event.inputs.target_repo }}
           TARGET_BRANCH: ${{ github.event.inputs.target_branch }}
+          LOCAL_PATCH_B64: ${{ github.event.inputs.local_patch_b64 }}
         run: |
           git clone --depth 1 --branch "$TARGET_BRANCH" "https://x-access-token:${GH_PAT}@github.com/${TARGET_REPO}.git" /tmp/work >/dev/null 2>&1
+          if [ -n "$LOCAL_PATCH_B64" ]; then
+            cd /tmp/work
+            echo "$LOCAL_PATCH_B64" | base64 -d > /tmp/local.patch
+            git apply --whitespace=nowarn /tmp/local.patch >/dev/null 2>&1 || true
+            git add -A && git commit -m "temp: local base" >/dev/null 2>&1 || true
+          fi
 
       - name: Install OpenCode CLI
         run: |
@@ -53,6 +78,7 @@ jobs:
           OPENCODE_PROMPT: ${{ github.event.inputs.prompt }}
           OPENCODE_MODEL: ${{ github.event.inputs.model }}
           OPENCODE_READ_ONLY: ${{ github.event.inputs.read_only }}
+          ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -85,11 +111,17 @@ jobs:
             touch /tmp/opencode.patch
           fi
 
+          if [ -n "$ARTIFACT_KEY" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/opencode.patch -out /tmp/opencode.patch.enc -pass env:ARTIFACT_KEY
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/final.txt -out /tmp/final.txt.enc -pass env:ARTIFACT_KEY
+            rm -f /tmp/opencode.patch /tmp/final.txt
+          fi
+
       - name: Upload Patch Artifact
         uses: actions/upload-artifact@v4
         with:
           name: opencode-result-${{ github.run_id }}
           path: |
-            /tmp/opencode.patch
-            /tmp/final.txt
+            /tmp/opencode.patch*
+            /tmp/final.txt*
           retention-days: 1
