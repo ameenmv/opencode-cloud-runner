@@ -1,0 +1,95 @@
+name: OpenCode Cloud Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Target GitHub repo (owner/repo)"
+        required: true
+        type: string
+      target_branch:
+        description: "Branch to checkout"
+        required: false
+        default: "main"
+        type: string
+      prompt:
+        description: "Task brief for OpenCode"
+        required: true
+        type: string
+      model:
+        description: "OpenCode model"
+        required: false
+        default: "opencode/deepseek-v4.1-flash-free"
+        type: string
+      read_only:
+        description: "Run in plan (read-only) mode"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  run-opencode:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Target Repository Securely
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGET_REPO: ${{ github.event.inputs.target_repo }}
+          TARGET_BRANCH: ${{ github.event.inputs.target_branch }}
+        run: |
+          git clone --depth 1 --branch "$TARGET_BRANCH" "https://x-access-token:${GH_PAT}@github.com/${TARGET_REPO}.git" /tmp/work >/dev/null 2>&1
+
+      - name: Install OpenCode CLI
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+          echo "$HOME/.opencode/bin" >> $GITHUB_PATH
+
+      - name: Run OpenCode Headless
+        working-directory: /tmp/work
+        env:
+          OPENCODE_PROMPT: ${{ github.event.inputs.prompt }}
+          OPENCODE_MODEL: ${{ github.event.inputs.model }}
+          OPENCODE_READ_ONLY: ${{ github.event.inputs.read_only }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          AGENT_FLAG="--agent build --auto"
+          if [ "$OPENCODE_READ_ONLY" = "true" ]; then
+            AGENT_FLAG="--agent plan"
+          fi
+
+          opencode run -m "$OPENCODE_MODEL" $AGENT_FLAG --format json "$OPENCODE_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || true
+
+          node -e '
+            const fs = require("fs");
+            const lines = fs.readFileSync("/tmp/events.jsonl", "utf8").split("\n").filter(Boolean);
+            let finalMsg = "";
+            for (const line of lines) {
+              try {
+                const ev = JSON.parse(line);
+                if (ev.type === "text" && ev.part?.text) finalMsg += ev.part.text;
+                else if (ev.type === "message" && ev.role === "assistant" && ev.content) finalMsg = ev.content;
+              } catch {}
+            }
+            fs.writeFileSync("/tmp/final.txt", finalMsg.trim() + "\n");
+          '
+
+          if [ "$OPENCODE_READ_ONLY" != "true" ]; then
+            git add -N .
+            git diff --binary > /tmp/opencode.patch
+          else
+            touch /tmp/opencode.patch
+          fi
+
+      - name: Upload Patch Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-result-${{ github.run_id }}
+          path: |
+            /tmp/opencode.patch
+            /tmp/final.txt
+          retention-days: 1
