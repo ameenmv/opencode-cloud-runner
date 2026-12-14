@@ -21,6 +21,16 @@ on:
         required: false
         default: "opencode/deepseek-v4.1-flash-free"
         type: string
+      mode:
+        description: "Execution mode: implement or research"
+        required: false
+        default: "implement"
+        type: string
+      level:
+        description: "Ripple HUD / fable-mode intensity: auto, lite, full, deep"
+        required: false
+        default: "auto"
+        type: string
       read_only:
         description: "Run in plan (read-only) mode"
         required: false
@@ -52,6 +62,33 @@ jobs:
             echo "::add-mask::$ARTIFACT_KEY"
           fi
 
+      - name: Load Runner Config & Skills (Ripple HUD + Curated Pack)
+        uses: actions/checkout@v4
+        with:
+          path: runner-assets
+          fetch-depth: 1
+
+      - name: Install OpenCode Config & Skills
+        run: |
+          mkdir -p ~/.config/opencode
+          cp runner-assets/config/opencode.json ~/.config/opencode/opencode.json
+          cp runner-assets/config/fable-agents.md ~/.config/opencode/fable-agents.md
+          cp -r runner-assets/skills ~/.config/opencode/skills
+
+      - name: Cache OpenCode CLI
+        id: cache-opencode
+        uses: actions/cache@v4
+        with:
+          path: ~/.opencode
+          key: opencode-v2-linux-x64
+
+      - name: Install OpenCode CLI (on cache miss)
+        run: |
+          if [ ! -x "$HOME/.opencode/bin/opencode" ]; then
+            curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+          fi
+          echo "$HOME/.opencode/bin" >> $GITHUB_PATH
+
       - name: Clone Target Repository Securely
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -67,28 +104,32 @@ jobs:
             git add -A && git commit -m "temp: local base" >/dev/null 2>&1 || true
           fi
 
-      - name: Install OpenCode CLI
-        run: |
-          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
-          echo "$HOME/.opencode/bin" >> $GITHUB_PATH
-
       - name: Run OpenCode Headless
         working-directory: /tmp/work
         env:
           OPENCODE_PROMPT: ${{ github.event.inputs.prompt }}
           OPENCODE_MODEL: ${{ github.event.inputs.model }}
+          OPENCODE_MODE: ${{ github.event.inputs.mode }}
+          OPENCODE_LEVEL: ${{ github.event.inputs.level }}
           OPENCODE_READ_ONLY: ${{ github.event.inputs.read_only }}
           ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
+          IS_READ_ONLY="false"
           AGENT_FLAG="--agent build --auto"
-          if [ "$OPENCODE_READ_ONLY" = "true" ]; then
+          if [ "$OPENCODE_READ_ONLY" = "true" ] || [ "$OPENCODE_MODE" = "research" ]; then
+            IS_READ_ONLY="true"
             AGENT_FLAG="--agent plan"
           fi
 
-          opencode run -m "$OPENCODE_MODEL" $AGENT_FLAG --format json "$OPENCODE_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || true
+          FINAL_PROMPT="$OPENCODE_PROMPT"
+          if [ -n "$OPENCODE_LEVEL" ] && [ "$OPENCODE_LEVEL" != "auto" ]; then
+            FINAL_PROMPT="fable level: $OPENCODE_LEVEL\n\n$OPENCODE_PROMPT"
+          fi
+
+          opencode run -m "$OPENCODE_MODEL" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || true
 
           node -e '
             const fs = require("fs");
@@ -104,7 +145,7 @@ jobs:
             fs.writeFileSync("/tmp/final.txt", finalMsg.trim() + "\n");
           '
 
-          if [ "$OPENCODE_READ_ONLY" != "true" ]; then
+          if [ "$IS_READ_ONLY" != "true" ]; then
             git add -N .
             git diff --binary > /tmp/opencode.patch
           else
