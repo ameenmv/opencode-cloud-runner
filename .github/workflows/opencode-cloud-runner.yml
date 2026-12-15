@@ -53,7 +53,7 @@ permissions:
 jobs:
   run-opencode:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
     steps:
       - name: Mask Secrets
         env:
@@ -137,7 +137,8 @@ jobs:
           attempt() {
             local model="$1"
             local code=0
-            timeout 40m opencode run -m "$model" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || code=$?
+            timeout 340m opencode run -m "$model" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || code=$?
+            LAST_CODE=$code
             echo "attempt model=$model exit=$code events=$(wc -l < /tmp/events.jsonl)" >> /tmp/diag.txt
             tail -n 15 /tmp/opencode.stderr.log >> /tmp/diag.txt 2>/dev/null || true
             return 0
@@ -146,8 +147,10 @@ jobs:
             grep -q '"type":"text"' /tmp/events.jsonl 2>/dev/null
           }
 
+          LAST_CODE=0
           attempt "$OPENCODE_MODEL"
-          if ! has_output && [ "$OPENCODE_MODEL" != "$FALLBACK_MODEL" ]; then
+          # Never retry after a timeout (exit 124): the job has no time left.
+          if ! has_output && [ "$LAST_CODE" != "124" ] && [ "$OPENCODE_MODEL" != "$FALLBACK_MODEL" ]; then
             echo "no output from $OPENCODE_MODEL; retrying with $FALLBACK_MODEL" >> /tmp/diag.txt
             attempt "$FALLBACK_MODEL"
           fi
