@@ -53,6 +53,7 @@ permissions:
 jobs:
   run-opencode:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Mask Secrets
         env:
@@ -126,10 +127,30 @@ jobs:
 
           FINAL_PROMPT="$OPENCODE_PROMPT"
           if [ -n "$OPENCODE_LEVEL" ] && [ "$OPENCODE_LEVEL" != "auto" ]; then
-            FINAL_PROMPT="fable level: $OPENCODE_LEVEL\n\n$OPENCODE_PROMPT"
+            FINAL_PROMPT="$(printf 'fable level: %s\n\n%s' "$OPENCODE_LEVEL" "$OPENCODE_PROMPT")"
           fi
 
-          opencode run -m "$OPENCODE_MODEL" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || true
+          # Run OpenCode with a hard per-attempt cap. If a free model returns nothing
+          # (rate limit / provider error), retry once with a fallback free model.
+          FALLBACK_MODEL="opencode/beam-free"
+          : > /tmp/diag.txt
+          attempt() {
+            local model="$1"
+            local code=0
+            timeout 40m opencode run -m "$model" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || code=$?
+            echo "attempt model=$model exit=$code events=$(wc -l < /tmp/events.jsonl)" >> /tmp/diag.txt
+            tail -n 15 /tmp/opencode.stderr.log >> /tmp/diag.txt 2>/dev/null || true
+            return 0
+          }
+          has_output() {
+            grep -q '"type":"text"' /tmp/events.jsonl 2>/dev/null
+          }
+
+          attempt "$OPENCODE_MODEL"
+          if ! has_output && [ "$OPENCODE_MODEL" != "$FALLBACK_MODEL" ]; then
+            echo "no output from $OPENCODE_MODEL; retrying with $FALLBACK_MODEL" >> /tmp/diag.txt
+            attempt "$FALLBACK_MODEL"
+          fi
 
           node -e '
             const fs = require("fs");
@@ -155,7 +176,8 @@ jobs:
           if [ -n "$ARTIFACT_KEY" ]; then
             openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/opencode.patch -out /tmp/opencode.patch.enc -pass env:ARTIFACT_KEY
             openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/final.txt -out /tmp/final.txt.enc -pass env:ARTIFACT_KEY
-            rm -f /tmp/opencode.patch /tmp/final.txt
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/diag.txt -out /tmp/diag.txt.enc -pass env:ARTIFACT_KEY
+            rm -f /tmp/opencode.patch /tmp/final.txt /tmp/diag.txt
           fi
 
       - name: Upload Patch Artifact
@@ -165,4 +187,5 @@ jobs:
           path: |
             /tmp/opencode.patch*
             /tmp/final.txt*
+            /tmp/diag.txt*
           retention-days: 1
