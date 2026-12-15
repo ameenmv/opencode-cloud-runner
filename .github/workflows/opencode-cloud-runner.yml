@@ -46,6 +46,11 @@ on:
         required: false
         default: ""
         type: string
+      notify_topic:
+        description: "Optional ntfy.sh topic to notify on completion"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -58,9 +63,13 @@ jobs:
       - name: Mask Secrets
         env:
           ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
+          NOTIFY_TOPIC: ${{ github.event.inputs.notify_topic }}
         run: |
           if [ -n "$ARTIFACT_KEY" ]; then
             echo "::add-mask::$ARTIFACT_KEY"
+          fi
+          if [ -n "$NOTIFY_TOPIC" ]; then
+            echo "::add-mask::$NOTIFY_TOPIC"
           fi
 
       - name: Load Runner Config & Skills (Ripple HUD + Curated Pack)
@@ -192,3 +201,10 @@ jobs:
             /tmp/final.txt*
             /tmp/diag.txt*
           retention-days: 1
+
+      - name: Notify Completion via ntfy
+        if: always() && github.event.inputs.notify_topic != ''
+        env:
+          NOTIFY_TOPIC: ${{ github.event.inputs.notify_topic }}
+        run: |
+          curl -fsS -d "done:${{ github.run_id }}" "https://ntfy.sh/${NOTIFY_TOPIC}" >/dev/null 2>&1 || true
