@@ -156,8 +156,8 @@ jobs:
               "opencode/deepseek-v4.1-flash-free",
               "opencode/mimo-v2.6-flash-free",
               "opencode/nemotron-3.5-lightning-free",
-              "github-models/openai/gpt-4.1-mini",
-              "github-models/deepseek/deepseek-v3-0324"
+              "opencode/hy4-flash-free",
+              "opencode/iceman-free"
             ];
             let opts = {};
             try {

@@ -3,38 +3,5 @@
   "instructions": ["~/.config/opencode/fable-agents.md"],
   "skills": {
     "paths": ["~/.config/opencode/skills"]
-  },
-  "provider": {
-    "github-models": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "GitHub Models",
-      "options": {
-        "baseURL": "https://models.github.ai/inference",
-        "apiKey": "{env:GITHUB_TOKEN}"
-      },
-      "models": {
-        "openai/gpt-4.1-mini": {
-          "name": "GPT-4.1 Mini (GitHub Models)",
-          "limit": {
-            "context": 128000,
-            "output": 16384
-          }
-        },
-        "openai/gpt-4.1": {
-          "name": "GPT-4.1 (GitHub Models)",
-          "limit": {
-            "context": 128000,
-            "output": 16384
-          }
-        },
-        "deepseek/deepseek-v3-0324": {
-          "name": "DeepSeek V3 (GitHub Models)",
-          "limit": {
-            "context": 128000,
-            "output": 16384
-          }
-        }
-      }
-    }
   }
 }
