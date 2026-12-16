@@ -225,6 +225,9 @@ jobs:
             LAST_CODE=$code
             echo "attempt model=$model exit=$code events=$(wc -l < /tmp/events.jsonl)" >> /tmp/diag.txt
             tail -n 15 /tmp/opencode.stderr.log >> /tmp/diag.txt 2>/dev/null || true
+            if [ "$code" != "0" ]; then
+              tail -n 3 /tmp/events.jsonl >> /tmp/diag.txt 2>/dev/null || true
+            fi
             return 0
           }
 
