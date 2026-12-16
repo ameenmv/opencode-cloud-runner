@@ -143,6 +143,34 @@ jobs:
           # (rate limit / provider error), retry once with a fallback free model.
           FALLBACK_MODEL="opencode/beam-free"
           : > /tmp/diag.txt
+          START_TS=$(date +%s)
+          PROGRESS_PID=""
+          if [ -n "$NOTIFY_TOPIC" ]; then
+            (
+              while true; do
+                sleep 90
+                MSG=$(node -e '
+                  const fs = require("fs");
+                  const elapsed = Math.floor((Date.now()/1000 - Number(process.argv[1])) / 60);
+                  let steps = 0, lastTool = "thinking";
+                  try {
+                    const lines = fs.readFileSync("/tmp/events.jsonl", "utf8").split("\n").filter(Boolean);
+                    for (const l of lines) {
+                      try {
+                        const ev = JSON.parse(l);
+                        if (ev.type === "step_start") steps++;
+                        if (ev.type === "tool_use" && ev.part?.tool) lastTool = ev.part.tool;
+                      } catch {}
+                    }
+                  } catch {}
+                  console.log(`progress:${process.argv[2]}|${elapsed}m|${steps} steps|last: ${lastTool}`);
+                ' "$START_TS" "${{ github.run_id }}")
+                curl -fsS -d "$MSG" "https://ntfy.sh/${NOTIFY_TOPIC}" >/dev/null 2>&1 || true
+              done
+            ) &
+            PROGRESS_PID=$!
+          fi
+
           attempt() {
             local model="$1"
             local code=0
@@ -162,6 +190,9 @@ jobs:
           if ! has_output && [ "$LAST_CODE" != "124" ] && [ "$OPENCODE_MODEL" != "$FALLBACK_MODEL" ]; then
             echo "no output from $OPENCODE_MODEL; retrying with $FALLBACK_MODEL" >> /tmp/diag.txt
             attempt "$FALLBACK_MODEL"
+          fi
+          if [ -n "$PROGRESS_PID" ]; then
+            kill "$PROGRESS_PID" >/dev/null 2>&1 || true
           fi
 
           node -e '
