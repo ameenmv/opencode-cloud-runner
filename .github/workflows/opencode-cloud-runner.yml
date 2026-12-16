@@ -51,6 +51,11 @@ on:
         required: false
         default: ""
         type: string
+      options_json:
+        description: "Optional JSON: { verify_cmd, setup_cmd, max_fix_attempts, fallback_models }"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -106,7 +111,11 @@ jobs:
           TARGET_BRANCH: ${{ github.event.inputs.target_branch }}
           LOCAL_PATCH_B64: ${{ github.event.inputs.local_patch_b64 }}
         run: |
-          git clone --depth 1 --branch "$TARGET_BRANCH" "https://x-access-token:${GH_PAT}@github.com/${TARGET_REPO}.git" /tmp/work >/dev/null 2>&1
+          if [ -n "$GH_PAT" ]; then
+            git clone --depth 1 --branch "$TARGET_BRANCH" "https://x-access-token:${GH_PAT}@github.com/${TARGET_REPO}.git" /tmp/work >/dev/null 2>&1
+          else
+            git clone --depth 1 --branch "$TARGET_BRANCH" "https://github.com/${TARGET_REPO}.git" /tmp/work >/dev/null 2>&1
+          fi
           if [ -n "$LOCAL_PATCH_B64" ]; then
             cd /tmp/work
             echo "$LOCAL_PATCH_B64" | base64 -d > /tmp/local.patch
@@ -114,7 +123,7 @@ jobs:
             git add -A && git commit -m "temp: local base" >/dev/null 2>&1 || true
           fi
 
-      - name: Run OpenCode Headless
+      - name: Run OpenCode Headless (Smart Fallback + Self-Healing Gates)
         working-directory: /tmp/work
         env:
           OPENCODE_PROMPT: ${{ github.event.inputs.prompt }}
@@ -123,9 +132,13 @@ jobs:
           OPENCODE_LEVEL: ${{ github.event.inputs.level }}
           OPENCODE_READ_ONLY: ${{ github.event.inputs.read_only }}
           ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
+          NOTIFY_TOPIC: ${{ github.event.inputs.notify_topic }}
+          OPTIONS_JSON: ${{ github.event.inputs.options_json }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           IS_READ_ONLY="false"
           AGENT_FLAG="--agent build --auto"
@@ -134,14 +147,47 @@ jobs:
             AGENT_FLAG="--agent plan"
           fi
 
+          # Parse options_json safely via node into /tmp/runner-opts.env
+          node -e '
+            const fs = require("fs");
+            const defaults = [
+              "opencode/deepseek-v4.1-flash-free",
+              "opencode/mimo-v2.6-flash-free",
+              "opencode/beam-free",
+              "opencode/nemotron-3.5-lightning-free",
+              "opencode/flint-40b-free"
+            ];
+            let opts = {};
+            try {
+              if (process.env.OPTIONS_JSON && process.env.OPTIONS_JSON.trim()) {
+                opts = JSON.parse(process.env.OPTIONS_JSON);
+              }
+            } catch (e) {
+              fs.appendFileSync("/tmp/diag.txt", "options_json parse error: " + e.message + "\n");
+            }
+            const fallbacks = Array.isArray(opts.fallback_models) && opts.fallback_models.length > 0
+              ? opts.fallback_models.filter(m => typeof m === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@~\/#-]*$/.test(m))
+              : defaults;
+            const verifyCmd = typeof opts.verify_cmd === "string" ? opts.verify_cmd.trim() : "";
+            const setupCmd = typeof opts.setup_cmd === "string" ? opts.setup_cmd.trim() : "";
+            let maxFix = Number.isInteger(opts.max_fix_attempts) ? opts.max_fix_attempts : 2;
+            if (maxFix < 0) maxFix = 0;
+            if (maxFix > 3) maxFix = 3;
+            fs.writeFileSync("/tmp/fallback-models.txt", fallbacks.join("\n") + "\n");
+            fs.writeFileSync("/tmp/verify-cmd.txt", verifyCmd);
+            fs.writeFileSync("/tmp/setup-cmd.txt", setupCmd);
+            fs.writeFileSync("/tmp/max-fix.txt", String(maxFix));
+          '
+
+          VERIFY_CMD="$(cat /tmp/verify-cmd.txt)"
+          SETUP_CMD="$(cat /tmp/setup-cmd.txt)"
+          MAX_FIX="$(cat /tmp/max-fix.txt)"
+
           FINAL_PROMPT="$OPENCODE_PROMPT"
           if [ -n "$OPENCODE_LEVEL" ] && [ "$OPENCODE_LEVEL" != "auto" ]; then
             FINAL_PROMPT="$(printf 'fable level: %s\n\n%s' "$OPENCODE_LEVEL" "$OPENCODE_PROMPT")"
           fi
 
-          # Run OpenCode with a hard per-attempt cap. If a free model returns nothing
-          # (rate limit / provider error), retry once with a fallback free model.
-          FALLBACK_MODEL="opencode/beam-free"
           : > /tmp/diag.txt
           START_TS=$(date +%s)
           PROGRESS_PID=""
@@ -173,41 +219,112 @@ jobs:
 
           attempt() {
             local model="$1"
+            local prompt_text="$2"
             local code=0
-            timeout 340m opencode run -m "$model" $AGENT_FLAG --format json "$FINAL_PROMPT" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || code=$?
+            timeout 300m opencode run -m "$model" $AGENT_FLAG --format json "$prompt_text" > /tmp/events.jsonl 2> /tmp/opencode.stderr.log || code=$?
             LAST_CODE=$code
             echo "attempt model=$model exit=$code events=$(wc -l < /tmp/events.jsonl)" >> /tmp/diag.txt
             tail -n 15 /tmp/opencode.stderr.log >> /tmp/diag.txt 2>/dev/null || true
             return 0
           }
+
           has_output() {
             grep -q '"type":"text"' /tmp/events.jsonl 2>/dev/null
           }
 
-          LAST_CODE=0
-          attempt "$OPENCODE_MODEL"
-          # Never retry after a timeout (exit 124): the job has no time left.
-          if ! has_output && [ "$LAST_CODE" != "124" ] && [ "$OPENCODE_MODEL" != "$FALLBACK_MODEL" ]; then
-            echo "no output from $OPENCODE_MODEL; retrying with $FALLBACK_MODEL" >> /tmp/diag.txt
-            attempt "$FALLBACK_MODEL"
+          run_with_fallback() {
+            local primary="$1"
+            local prompt_text="$2"
+            local tried="|$primary|"
+            LAST_CODE=0
+            ACTIVE_MODEL="$primary"
+            attempt "$primary" "$prompt_text"
+            if has_output || [ "$LAST_CODE" = "124" ]; then
+              return 0
+            fi
+            while IFS= read -r fb; do
+              [ -z "$fb" ] && continue
+              case "$tried" in
+                *"|$fb|"*) continue ;;
+              esac
+              tried="${tried}${fb}|"
+              echo "no output from $ACTIVE_MODEL; falling back to $fb" >> /tmp/diag.txt
+              ACTIVE_MODEL="$fb"
+              attempt "$fb" "$prompt_text"
+              if has_output || [ "$LAST_CODE" = "124" ]; then
+                return 0
+              fi
+            done < /tmp/fallback-models.txt
+            return 0
+          }
+
+          extract_final_msg() {
+            node -e '
+              const fs = require("fs");
+              const lines = fs.readFileSync("/tmp/events.jsonl", "utf8").split("\n").filter(Boolean);
+              let finalMsg = "";
+              for (const line of lines) {
+                try {
+                  const ev = JSON.parse(line);
+                  if (ev.type === "text" && ev.part?.text) finalMsg += ev.part.text;
+                  else if (ev.type === "message" && ev.role === "assistant" && ev.content) finalMsg = ev.content;
+                } catch {}
+              }
+              process.stdout.write(finalMsg.trim());
+            '
+          }
+
+          # 1) Main OpenCode run with smart fallback chain
+          run_with_fallback "$OPENCODE_MODEL" "$FINAL_PROMPT"
+          MAIN_MSG="$(extract_final_msg)"
+          printf '%s\n' "$MAIN_MSG" > /tmp/final.txt
+          echo "active_model=$ACTIVE_MODEL" >> /tmp/diag.txt
+
+          # 2) Self-Healing Gate Loop (implement mode only, when verify_cmd is provided)
+          if [ "$IS_READ_ONLY" != "true" ] && [ -n "$VERIFY_CMD" ] && has_output; then
+            if [ -n "$SETUP_CMD" ]; then
+              echo "running setup_cmd: $SETUP_CMD" >> /tmp/diag.txt
+              bash -lc "$SETUP_CMD" > /tmp/setup.log 2>&1 || {
+                echo "setup_cmd failed (exit $?)" >> /tmp/diag.txt
+                tail -n 30 /tmp/setup.log >> /tmp/diag.txt 2>/dev/null || true
+              }
+            fi
+
+            VERIFY_OK="false"
+            FIX_ROUND=0
+            while true; do
+              V_CODE=0
+              bash -lc "$VERIFY_CMD" > /tmp/verify.log 2>&1 || V_CODE=$?
+              echo "verify round=$FIX_ROUND exit=$V_CODE cmd=$VERIFY_CMD" >> /tmp/diag.txt
+              if [ "$V_CODE" = "0" ]; then
+                VERIFY_OK="true"
+                break
+              fi
+              if [ "$FIX_ROUND" -ge "$MAX_FIX" ]; then
+                break
+              fi
+              FIX_ROUND=$((FIX_ROUND + 1))
+              FAIL_TAIL="$(tail -n 120 /tmp/verify.log 2>/dev/null || true)"
+              FIX_PROMPT="$(printf '<self_healing_fix>\nThe verification gate failed after your previous changes (attempt %d of %d).\nCommand: %s\nExit code: %d\n\nOutput (tail):\n```\n%s\n```\n\nFix ONLY the failure above so that `%s` exits 0.\nStay strictly within the original task scope. Do NOT run git add or git commit.\nEnd with a short summary of what you fixed.\n</self_healing_fix>' "$FIX_ROUND" "$MAX_FIX" "$VERIFY_CMD" "$V_CODE" "$FAIL_TAIL" "$VERIFY_CMD")"
+              echo "self-healing fix round=$FIX_ROUND using model=$ACTIVE_MODEL" >> /tmp/diag.txt
+              run_with_fallback "$ACTIVE_MODEL" "$FIX_PROMPT"
+              FIX_MSG="$(extract_final_msg)"
+              if [ -n "$FIX_MSG" ]; then
+                printf '\n\n---\n### Self-Healing Fix (Round %d)\n%s\n' "$FIX_ROUND" "$FIX_MSG" >> /tmp/final.txt
+              fi
+            done
+
+            if [ "$VERIFY_OK" = "true" ]; then
+              printf '\n\n---\n### Cloud Verification Gate: PASS\n- Command: `%s`\n- Self-healing rounds used: %d / %d\n- Model: `%s`\n' "$VERIFY_CMD" "$FIX_ROUND" "$MAX_FIX" "$ACTIVE_MODEL" >> /tmp/final.txt
+            else
+              FAIL_TAIL="$(tail -n 60 /tmp/verify.log 2>/dev/null || true)"
+              printf '\n\n---\n### Cloud Verification Gate: FAIL\n- Command: `%s`\n- Self-healing rounds used: %d / %d\n- Model: `%s`\n\n```\n%s\n```\n' "$VERIFY_CMD" "$FIX_ROUND" "$MAX_FIX" "$ACTIVE_MODEL" "$FAIL_TAIL" >> /tmp/final.txt
+            fi
           fi
+
           if [ -n "$PROGRESS_PID" ]; then
             kill "$PROGRESS_PID" >/dev/null 2>&1 || true
           fi
-
-          node -e '
-            const fs = require("fs");
-            const lines = fs.readFileSync("/tmp/events.jsonl", "utf8").split("\n").filter(Boolean);
-            let finalMsg = "";
-            for (const line of lines) {
-              try {
-                const ev = JSON.parse(line);
-                if (ev.type === "text" && ev.part?.text) finalMsg += ev.part.text;
-                else if (ev.type === "message" && ev.role === "assistant" && ev.content) finalMsg = ev.content;
-              } catch {}
-            }
-            fs.writeFileSync("/tmp/final.txt", finalMsg.trim() + "\n");
-          '
 
           if [ "$IS_READ_ONLY" != "true" ]; then
             git add -N .
