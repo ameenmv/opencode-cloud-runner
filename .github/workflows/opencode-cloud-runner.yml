@@ -136,11 +136,15 @@ jobs:
           NOTIFY_TOPIC: ${{ github.event.inputs.notify_topic }}
           OPTIONS_JSON: ${{ github.event.inputs.options_json }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY || secrets.GEMINI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
           IS_READ_ONLY="false"
           AGENT_FLAG="--agent build --auto"
@@ -149,16 +153,33 @@ jobs:
             AGENT_FLAG="--agent plan"
           fi
 
-          # Parse options_json safely via node into /tmp/runner-opts.env
+          # Parse options_json and dynamically build the Smart Free-Tier Fallback Chain
+          # based on which free provider secrets are configured on this runner repo.
           node -e '
             const fs = require("fs");
-            const defaults = [
+            const autoChain = [];
+            if (process.env.CEREBRAS_API_KEY) {
+              autoChain.push("cerebras/qwen-3.8-27b", "cerebras/gpt-oss-120b");
+            }
+            if (process.env.GROQ_API_KEY) {
+              autoChain.push("groq/qwen/qwen3.8-27b");
+            }
+            if (process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
+              autoChain.push("google/gemini-2.5-flash", "google/gemini-2.5-flash-lite");
+            }
+            if (process.env.NVIDIA_API_KEY) {
+              autoChain.push("nvidia/qwen/qwen4-35b-a3b", "nvidia/nvidia/nemotron-3-ultra-550b-a55b", "nvidia/moonshotai/kimi-k3.1-pro");
+            }
+            if (process.env.OPENROUTER_API_KEY) {
+              autoChain.push("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "openrouter/google/gemma-4-31b-it:free", "openrouter/nvidia/nemotron-3.5-super-vl:free");
+            }
+            // Always keep keyless OpenCode free models as last-resort fallback
+            autoChain.push(
               "opencode/deepseek-v4.1-flash-free",
               "opencode/mimo-v2.6-flash-free",
-              "opencode/nemotron-3.5-lightning-free",
-              "opencode/hy4-flash-free",
-              "opencode/iceman-free"
-            ];
+              "opencode/nemotron-3.5-lightning-free"
+            );
+
             let opts = {};
             try {
               if (process.env.OPTIONS_JSON && process.env.OPTIONS_JSON.trim()) {
@@ -169,7 +190,7 @@ jobs:
             }
             const fallbacks = Array.isArray(opts.fallback_models) && opts.fallback_models.length > 0
               ? opts.fallback_models.filter(m => typeof m === "string" && /^[A-Za-z0-9][A-Za-z0-9._:@~\/#-]*$/.test(m))
-              : defaults;
+              : autoChain;
             const verifyCmd = typeof opts.verify_cmd === "string" ? opts.verify_cmd.trim() : "";
             const setupCmd = typeof opts.setup_cmd === "string" ? opts.setup_cmd.trim() : "";
             let maxFix = Number.isInteger(opts.max_fix_attempts) ? opts.max_fix_attempts : 2;
@@ -280,7 +301,15 @@ jobs:
           }
 
           # 1) Main OpenCode run with smart fallback chain
-          run_with_fallback "$OPENCODE_MODEL" "$FINAL_PROMPT"
+          PRIMARY_MODEL="$OPENCODE_MODEL"
+          FIRST_AUTO="$(head -n 1 /tmp/fallback-models.txt 2>/dev/null || true)"
+          if [ -n "$FIRST_AUTO" ] && [ "$PRIMARY_MODEL" = "auto" -o "$PRIMARY_MODEL" = "opencode/deepseek-v4.1-flash-free" ]; then
+            case "$FIRST_AUTO" in
+              opencode/*) ;;
+              *) PRIMARY_MODEL="$FIRST_AUTO" ;;
+            esac
+          fi
+          run_with_fallback "$PRIMARY_MODEL" "$FINAL_PROMPT"
           MAIN_MSG="$(extract_final_msg)"
           printf '%s\n' "$MAIN_MSG" > /tmp/final.txt
           echo "active_model=$ACTIVE_MODEL" >> /tmp/diag.txt
