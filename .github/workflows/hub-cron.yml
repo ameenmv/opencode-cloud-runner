@@ -1,0 +1,29 @@
+name: Ameen Automation Hub Cron (Reminders, Uptime, Daily Briefing)
+
+on:
+  schedule:
+    # Check due reminders every 10 minutes
+    - cron: "*/10 * * * *"
+    # Morning Daily Briefing at 9:00 AM Cairo (07:00 UTC)
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+jobs:
+  trigger-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process Due Reminders
+        run: |
+          curl -fsS -X POST "https://ameeenmv.cloud.run/cron/reminders" --max-time 25 || true
+
+      - name: Check Website Uptime (every 30 min)
+        run: |
+          MIN=$(date -u +%M)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$MIN" -lt 10 ] || { [ "$MIN" -ge 30 ] && [ "$MIN" -lt 40 ]; }; then
+            curl -fsS -X POST "https://ameeenmv.cloud.run/cron/uptime-check" --max-time 25 || true
+          fi
+
+      - name: Send Morning Daily Briefing (9 AM Cairo / 07:00 UTC)
+        if: github.event.schedule == '0 7 * * *'
+        run: |
+          curl -fsS -X POST "https://ameeenmv.cloud.run/cron/daily-briefing" --max-time 25 || true
