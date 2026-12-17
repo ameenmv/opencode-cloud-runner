@@ -30,7 +30,7 @@ jobs:
         run: |
           curl -fsS -X POST "https://ameeenmv.cloud.run/cron/daily-briefing" --max-time 25 || true
 
-      - name: Send Daily AI & Tech Trend Digest (8 PM Cairo / 18:00 UTC)
-        if: github.event.schedule == '0 18 * * *'
+      - name: Send Daily AI & Tech Trend Digest (9 AM & 8 PM Cairo)
+        if: github.event.schedule == '0 7 * * *' || github.event.schedule == '0 18 * * *'
         run: |
           curl -fsS -X POST "https://ameeenmv.cloud.run/cron/daily-trends" --max-time 45 || true
