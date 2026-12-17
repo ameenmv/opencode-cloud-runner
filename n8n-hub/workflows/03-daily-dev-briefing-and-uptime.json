@@ -1,0 +1,157 @@
+{
+  "name": "03 - Daily Dev Briefing + Website Uptime Monitor (Telegram)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "morning-cron",
+      "name": "Every Day 9:00 AM (Cairo)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -520,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const GH_PAT = $env.GH_PAT || 'REPLACE_WITH_GITHUB_PAT';\nconst GH_USER = 'ameenmv';\nconst TELEGRAM_BOT_TOKEN = $env.TELEGRAM_BOT_TOKEN || 'REPLACE_WITH_TELEGRAM_BOT_TOKEN';\nconst CHAT_ID = $env.ALLOWED_TELEGRAM_USER_ID || 'REPLACE_WITH_YOUR_TELEGRAM_ID';\n\nconst headers = {\n  'Authorization': `Bearer ${GH_PAT}`,\n  'Accept': 'application/vnd.github+json',\n  'User-Agent': 'n8n-daily-briefing'\n};\n\nconst prs = await this.helpers.httpRequest({\n  method: 'GET',\n  url: `https://api.github.com/search/issues?q=is:pr+is:open+user:${GH_USER}&per_page=10`,\n  headers,\n  json: true\n});\n\nconst items = prs.items || [];\nconst lines = [\n  `☀️ صباح الفل! ملخص GitHub اليومي:`,\n  ``,\n  `🔀 Open PRs (${items.length}):`\n];\n\nif (items.length === 0) {\n  lines.push('✅ مفيش PRs مفتوحة حاليًا — الدنيا نضيفة!');\n} else {\n  for (const pr of items) {\n    const repoName = (pr.repository_url || '').split('/').slice(-2).join('/');\n    lines.push(`• [${repoName}] #${pr.number}: ${pr.title}\\n  ${pr.html_url}`);\n  }\n}\n\nreturn [{\n  json: {\n    TELEGRAM_BOT_TOKEN,\n    chatId: String(CHAT_ID),\n    text: lines.join('\\n')\n  }\n}];"
+      },
+      "id": "build-briefing",
+      "name": "Fetch Open GitHub PRs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $json.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.chatId, text: $json.text, disable_web_page_preview: true }) }}",
+        "options": {}
+      },
+      "id": "send-briefing",
+      "name": "Send Daily Briefing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        40,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "uptime-cron",
+      "name": "Every 15 Minutes (Uptime)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -520,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Add your live client sites / portfolio URLs here!\nconst SITES = [\n  // 'https://your-portfolio.com',\n  // 'https://mohamedserag.com'\n];\n\nconst TELEGRAM_BOT_TOKEN = $env.TELEGRAM_BOT_TOKEN || 'REPLACE_WITH_TELEGRAM_BOT_TOKEN';\nconst CHAT_ID = $env.ALLOWED_TELEGRAM_USER_ID || 'REPLACE_WITH_YOUR_TELEGRAM_ID';\n\nconst down = [];\nfor (const url of SITES) {\n  try {\n    const res = await this.helpers.httpRequest({\n      method: 'GET',\n      url,\n      timeout: 15000,\n      returnFullResponse: true\n    });\n    if (res.statusCode >= 400) {\n      down.push(`❌ ${url} -> HTTP ${res.statusCode}`);\n    }\n  } catch (err) {\n    down.push(`❌ ${url} -> ${err.message}`);\n  }\n}\n\nif (down.length === 0) {\n  return [];\n}\n\nreturn [{\n  json: {\n    TELEGRAM_BOT_TOKEN,\n    chatId: String(CHAT_ID),\n    text: `🚨 تنبيه Uptime — فيه مواقع واقعة دلوقتي:\\n\\n${down.join('\\n')}`\n  }\n}];"
+      },
+      "id": "check-sites",
+      "name": "Check Live Websites",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $json.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.chatId, text: $json.text }) }}",
+        "options": {}
+      },
+      "id": "send-uptime-alert",
+      "name": "Send Down Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        40,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Every Day 9:00 AM (Cairo)": {
+      "main": [
+        [
+          {
+            "node": "Fetch Open GitHub PRs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Open GitHub PRs": {
+      "main": [
+        [
+          {
+            "node": "Send Daily Briefing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 Minutes (Uptime)": {
+      "main": [
+        [
+          {
+            "node": "Check Live Websites",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Live Websites": {
+      "main": [
+        [
+          {
+            "node": "Send Down Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -1,0 +1,24 @@
+name: Keep n8n Hugging Face Space Awake
+
+on:
+  schedule:
+    # Ping every 6 hours so Hugging Face Space (48h sleep timeout) never sleeps
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    if: ${{ vars.N8N_SPACE_URL != '' }}
+    steps:
+      - name: Ping n8n Health Endpoint
+        env:
+          SPACE_URL: ${{ vars.N8N_SPACE_URL }}
+        run: |
+          URL="${SPACE_URL%/}/healthz"
+          echo "Pinging ${URL}..."
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 "$URL" || echo "000")
+          echo "HTTP status: $STATUS"
+          if [ "$STATUS" = "000" ]; then
+            exit 1
+          fi

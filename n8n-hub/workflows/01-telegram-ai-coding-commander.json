@@ -1,0 +1,312 @@
+{
+  "name": "01 - Telegram AI Coding Commander (Voice + Text -> OpenCode PR)",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message",
+          "callback_query"
+        ],
+        "additionalFields": {}
+      },
+      "id": "tg-trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -920,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// === CONFIGURE YOUR SETTINGS HERE ===\nconst CONFIG = {\n  ALLOWED_TELEGRAM_USER_ID: $env.ALLOWED_TELEGRAM_USER_ID || 'REPLACE_WITH_YOUR_TELEGRAM_ID',\n  RUNNER_REPO: 'ameenmv/opencode-cloud-runner',\n  RUNNER_WORKFLOW: 'opencode-cloud-runner.yml',\n  WEBHOOK_CALLBACK_URL: ($env.WEBHOOK_URL ? $env.WEBHOOK_URL.replace(/\\/$/, '') : 'https://YOUR-HF-USER-YOUR-SPACE.hf.space') + '/webhook/opencode-callback',\n  WEBHOOK_SECRET: $env.RUNNER_WEBHOOK_SECRET || 'change-me-strong-secret',\n  GROQ_API_KEY: $env.GROQ_API_KEY || 'REPLACE_WITH_GROQ_KEY',\n  GH_PAT: $env.GH_PAT || 'REPLACE_WITH_GITHUB_PAT',\n  TELEGRAM_BOT_TOKEN: $env.TELEGRAM_BOT_TOKEN || 'REPLACE_WITH_TELEGRAM_BOT_TOKEN'\n};\n\nconst update = $input.first().json;\nconst isCallback = Boolean(update.callback_query);\nconst fromId = String(isCallback ? update.callback_query.from.id : update.message?.from?.id || '');\nconst chatId = String(isCallback ? update.callback_query.message.chat.id : update.message?.chat?.id || '');\n\nif (fromId !== String(CONFIG.ALLOWED_TELEGRAM_USER_ID)) {\n  return [];\n}\n\nconst hasVoice = Boolean(!isCallback && update.message?.voice?.file_id);\nconst text = !isCallback ? (update.message?.text || update.message?.caption || '') : '';\nconst callbackData = isCallback ? (update.callback_query.data || '') : '';\nconst callbackQueryId = isCallback ? update.callback_query.id : '';\nconst callbackMessageId = isCallback ? update.callback_query.message.message_id : null;\n\nreturn [{\n  json: {\n    ...CONFIG,\n    eventType: isCallback ? 'callback' : (hasVoice ? 'voice' : 'text'),\n    fromId,\n    chatId,\n    text,\n    voiceFileId: hasVoice ? update.message.voice.file_id : '',\n    callbackData,\n    callbackQueryId,\n    callbackMessageId\n  }\n}];"
+      },
+      "id": "auth-and-config",
+      "name": "Auth & Config Router",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -680,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.eventType }}",
+              "operation": "equal",
+              "value2": "callback"
+            }
+          ]
+        }
+      },
+      "id": "is-callback",
+      "name": "Is Inline Button?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -440,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst [action, repo, prNumber] = (item.callbackData || '').split('|');\n\nif (!repo || !prNumber || !['merge', 'close'].includes(action)) {\n  return [{ json: { ...item, buttonResult: '⚠️ Unknown button action.' } }];\n}\n\nconst headers = {\n  'Authorization': `Bearer ${item.GH_PAT}`,\n  'Accept': 'application/vnd.github+json',\n  'X-GitHub-Api-Version': '2022-11-28',\n  'User-Agent': 'n8n-opencode-commander'\n};\n\nlet resultMsg = '';\ntry {\n  if (action === 'merge') {\n    const res = await this.helpers.httpRequest({\n      method: 'PUT',\n      url: `https://api.github.com/repos/${repo}/pulls/${prNumber}/merge`,\n      headers,\n      body: { merge_method: 'squash' },\n      json: true\n    });\n    resultMsg = res.merged\n      ? `✅ تم عمل Squash Merge لـ PR #${prNumber} في ${repo} بنجاح!`\n      : `⚠️ مقدرتش أعمل Merge لـ PR #${prNumber}: ${res.message || 'Check GitHub'}`;\n  } else if (action === 'close') {\n    await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `https://api.github.com/repos/${repo}/pulls/${prNumber}`,\n      headers,\n      body: { state: 'closed' },\n      json: true\n    });\n    resultMsg = `🗑️ تم إغلاق PR #${prNumber} في ${repo}.`;\n  }\n} catch (err) {\n  resultMsg = `❌ GitHub Error on PR #${prNumber}: ${err.message}`;\n}\n\n// Answer Telegram callback query to stop button spinner\ntry {\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: `https://api.telegram.org/bot${item.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`,\n    body: { callback_query_id: item.callbackQueryId, text: resultMsg.slice(0, 180) },\n    json: true\n  });\n} catch {}\n\nreturn [{ json: { ...item, buttonResult: resultMsg } }];"
+      },
+      "id": "handle-pr-button",
+      "name": "Execute PR Merge/Close",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -180,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $json.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.chatId, text: $json.buttonResult }) }}",
+        "options": {}
+      },
+      "id": "send-button-result",
+      "name": "Send Button Result",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        80,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.eventType }}",
+              "operation": "equal",
+              "value2": "voice"
+            }
+          ]
+        }
+      },
+      "id": "is-voice",
+      "name": "Is Voice Note?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        -180,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Download Telegram voice note and transcribe via Groq Whisper (Free & Ultra-fast)\nconst item = $input.first().json;\n\nconst fileMeta = await this.helpers.httpRequest({\n  method: 'GET',\n  url: `https://api.telegram.org/bot${item.TELEGRAM_BOT_TOKEN}/getFile?file_id=${item.voiceFileId}`,\n  json: true\n});\n\nconst filePath = fileMeta?.result?.file_path;\nif (!filePath) {\n  throw new Error('Could not resolve Telegram voice file_path');\n}\n\nconst audioBuffer = await this.helpers.httpRequest({\n  method: 'GET',\n  url: `https://api.telegram.org/file/bot${item.TELEGRAM_BOT_TOKEN}/${filePath}`,\n  encoding: 'arraybuffer'\n});\n\nconst boundary = '----n8nGroqBoundary' + Date.now();\nconst parts = [\n  Buffer.from(`--${boundary}\\r\\nContent-Disposition: form-data; name=\"model\"\\r\\n\\r\\nwhisper-large-v3-turbo\\r\\n`),\n  Buffer.from(`--${boundary}\\r\\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\\r\\nContent-Type: audio/ogg\\r\\n\\r\\n`),\n  Buffer.from(audioBuffer),\n  Buffer.from(`\\r\\n--${boundary}--\\r\\n`)\n];\nconst multipartBody = Buffer.concat(parts);\n\nconst transcriptRes = await this.helpers.httpRequest({\n  method: 'POST',\n  url: 'https://api.groq.com/openai/v1/audio/transcriptions',\n  headers: {\n    'Authorization': `Bearer ${item.GROQ_API_KEY}`,\n    'Content-Type': `multipart/form-data; boundary=${boundary}`\n  },\n  body: multipartBody,\n  json: true\n});\n\nreturn [{\n  json: {\n    ...item,\n    text: transcriptRes.text || ''\n  }\n}];"
+      },
+      "id": "transcribe-voice",
+      "name": "Transcribe Voice (Groq Whisper)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        80,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Smart Router: turns casual Egyptian Arabic or English into a structured OpenCode Runner dispatch\nconst item = $input.first().json;\nconst userMsg = (item.text || '').trim();\n\nif (!userMsg) {\n  return [{ json: { ...item, plan: { action: 'chat', reply_ar: 'مسمعتش حاجة واضحة — ابعتلي رسالة أو فويس تاني.' } } }];\n}\n\nconst systemPrompt = `You are a fast DevOps command router for @ameenmv.\nKnown repositories:\n- ameenmv/mohamedserag_ecommerce (Nuxt 4 + NestJS Arabic home-appliance e-commerce)\n- ameenmv/opencode-cloud-runner (GitHub Actions headless OpenCode runner)\n- ameenmv/opencode-ollama-runner (Ollama GitHub Actions runner)\n- ameenmv/new_portfolio (Portfolio website)\n- ameenmv/saaf-redesign\n- ameenmv/mirage-sunwake\n- ameenmv/elahwa\n\nAnalyze the user's Arabic or English message and respond ONLY with a valid JSON object (no markdown fences):\n{\n  \"action\": \"code\" | \"research\" | \"chat\",\n  \"target_repo\": \"ameenmv/repo-name or empty string if chat\",\n  \"target_branch\": \"main\",\n  \"pr_title\": \"Short English PR title (max 65 chars)\",\n  \"prompt\": \"Clear, actionable English engineering brief for OpenCode\",\n  \"verify_cmd\": \"Optional build/test command or empty string\",\n  \"reply_ar\": \"Short friendly Egyptian Arabic acknowledgement or direct answer\"\n}\n\nRules:\n- Use action=\"code\" when the user asks to edit, fix, add, or build something in a repo.\n- Use action=\"research\" when the user asks to inspect, review, or explain a repo without changing files.\n- Use action=\"chat\" if the user is just greeting, asking a general question, or didn't specify which repo to touch (ask them which repo in reply_ar).`;\n\nconst llmRes = await this.helpers.httpRequest({\n  method: 'POST',\n  url: 'https://api.groq.com/openai/v1/chat/completions',\n  headers: {\n    'Authorization': `Bearer ${item.GROQ_API_KEY}`,\n    'Content-Type': 'application/json'\n  },\n  body: {\n    model: 'llama-3.3-70b-versatile',\n    temperature: 0.1,\n    response_format: { type: 'json_object' },\n    messages: [\n      { role: 'system', content: systemPrompt },\n      { role: 'user', content: userMsg }\n    ]\n  },\n  json: true\n});\n\nlet plan = { action: 'chat', reply_ar: 'حصلت مشكلة في فهم الطلب، جرب تاني.' };\ntry {\n  const content = llmRes?.choices?.[0]?.message?.content || '{}';\n  plan = JSON.parse(content);\n} catch {}\n\nreturn [{ json: { ...item, userMsg, plan } }];"
+      },
+      "id": "ai-router",
+      "name": "AI Intent & Repo Router (Groq)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        340,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.plan.action }}",
+              "operation": "notEqual",
+              "value2": "chat"
+            }
+          ]
+        }
+      },
+      "id": "is-runner-task",
+      "name": "Dispatch to Runner?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        580,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst plan = item.plan;\nconst isResearch = plan.action === 'research';\n\nconst options = {};\nif (plan.verify_cmd) options.verify_cmd = plan.verify_cmd;\n\nconst inputs = {\n  target_repo: plan.target_repo,\n  target_branch: plan.target_branch || 'main',\n  prompt: plan.prompt,\n  model: 'auto',\n  mode: isResearch ? 'research' : 'implement',\n  read_only: isResearch,\n  create_pr: !isResearch,\n  pr_title: plan.pr_title || '',\n  webhook_url: item.WEBHOOK_CALLBACK_URL,\n  webhook_secret: item.WEBHOOK_SECRET,\n  options_json: Object.keys(options).length ? JSON.stringify(options) : '',\n  meta_json: JSON.stringify({ chat_id: item.chatId, original_text: item.userMsg })\n};\n\nawait this.helpers.httpRequest({\n  method: 'POST',\n  url: `https://api.github.com/repos/${item.RUNNER_REPO}/actions/workflows/${item.RUNNER_WORKFLOW}/dispatches`,\n  headers: {\n    'Authorization': `Bearer ${item.GH_PAT}`,\n    'Accept': 'application/vnd.github+json',\n    'X-GitHub-Api-Version': '2022-11-28',\n    'User-Agent': 'n8n-opencode-commander'\n  },\n  body: {\n    ref: 'main',\n    inputs\n  },\n  json: true\n});\n\nconst ack = `⚡ ${plan.reply_ar}\\n\\n📦 Repo: ${plan.target_repo} (${inputs.target_branch})\\n🎯 Mode: ${inputs.mode}${inputs.create_pr ? ' + Auto-PR' : ''}`;\n\nreturn [{ json: { ...item, telegramText: ack } }];"
+      },
+      "id": "dispatch-gh-action",
+      "name": "Trigger OpenCode Cloud Runner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $json.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.chatId, text: $json.telegramText || $json.plan?.reply_ar || 'Done' }) }}",
+        "options": {}
+      },
+      "id": "send-telegram-reply",
+      "name": "Reply on Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        360
+      ]
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Auth & Config Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auth & Config Router": {
+      "main": [
+        [
+          {
+            "node": "Is Inline Button?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Inline Button?": {
+      "main": [
+        [
+          {
+            "node": "Execute PR Merge/Close",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Voice Note?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute PR Merge/Close": {
+      "main": [
+        [
+          {
+            "node": "Send Button Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Voice Note?": {
+      "main": [
+        [
+          {
+            "node": "Transcribe Voice (Groq Whisper)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Intent & Repo Router (Groq)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe Voice (Groq Whisper)": {
+      "main": [
+        [
+          {
+            "node": "AI Intent & Repo Router (Groq)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Intent & Repo Router (Groq)": {
+      "main": [
+        [
+          {
+            "node": "Dispatch to Runner?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch to Runner?": {
+      "main": [
+        [
+          {
+            "node": "Trigger OpenCode Cloud Runner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reply on Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger OpenCode Cloud Runner": {
+      "main": [
+        [
+          {
+            "node": "Reply on Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

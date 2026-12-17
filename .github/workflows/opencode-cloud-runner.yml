@@ -56,6 +56,31 @@ on:
         required: false
         default: ""
         type: string
+      create_pr:
+        description: "Automatically push branch and open a Pull Request on target_repo"
+        required: false
+        default: false
+        type: boolean
+      pr_title:
+        description: "Optional Pull Request title (used when create_pr is true)"
+        required: false
+        default: ""
+        type: string
+      webhook_url:
+        description: "Optional webhook URL (e.g. n8n) to POST structured completion payload"
+        required: false
+        default: ""
+        type: string
+      webhook_secret:
+        description: "Optional secret sent in X-Runner-Secret header to webhook_url"
+        required: false
+        default: ""
+        type: string
+      meta_json:
+        description: "Optional JSON echoed back in webhook payload (e.g. Telegram chat_id)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -70,12 +95,20 @@ jobs:
         env:
           ARTIFACT_KEY: ${{ github.event.inputs.artifact_key }}
           NOTIFY_TOPIC: ${{ github.event.inputs.notify_topic }}
+          WEBHOOK_URL: ${{ github.event.inputs.webhook_url }}
+          WEBHOOK_SECRET: ${{ github.event.inputs.webhook_secret }}
         run: |
           if [ -n "$ARTIFACT_KEY" ]; then
             echo "::add-mask::$ARTIFACT_KEY"
           fi
           if [ -n "$NOTIFY_TOPIC" ]; then
             echo "::add-mask::$NOTIFY_TOPIC"
+          fi
+          if [ -n "$WEBHOOK_URL" ]; then
+            echo "::add-mask::$WEBHOOK_URL"
+          fi
+          if [ -n "$WEBHOOK_SECRET" ]; then
+            echo "::add-mask::$WEBHOOK_SECRET"
           fi
 
       - name: Load Runner Config & Skills (Ripple HUD + Curated Pack)
@@ -363,9 +396,36 @@ jobs:
           if [ "$IS_READ_ONLY" != "true" ]; then
             git add -N .
             git diff --binary > /tmp/opencode.patch
+            git status --short > /tmp/changed-files.txt
           else
             touch /tmp/opencode.patch
+            : > /tmp/changed-files.txt
           fi
+
+          # Save unencrypted metadata for Auto-PR & Webhook Callback steps
+          cp /tmp/final.txt /tmp/run-summary.txt 2>/dev/null || : > /tmp/run-summary.txt
+          VERIFY_STATUS="skipped"
+          if [ -n "$VERIFY_CMD" ]; then
+            if [ "${VERIFY_OK:-false}" = "true" ]; then
+              VERIFY_STATUS="pass"
+            else
+              VERIFY_STATUS="fail"
+            fi
+          fi
+          ACTIVE_MODEL_VAL="${ACTIVE_MODEL:-$OPENCODE_MODEL}"
+          ACTIVE_MODEL_VAL="$ACTIVE_MODEL_VAL" VERIFY_STATUS="$VERIFY_STATUS" IS_READ_ONLY="$IS_READ_ONLY" node -e '
+            const fs = require("fs");
+            const files = fs.readFileSync("/tmp/changed-files.txt", "utf8")
+              .split("\n")
+              .map(l => l.trim())
+              .filter(Boolean);
+            fs.writeFileSync("/tmp/run-meta.json", JSON.stringify({
+              model: process.env.ACTIVE_MODEL_VAL || "",
+              verify_status: process.env.VERIFY_STATUS || "skipped",
+              changed_files: files,
+              read_only: process.env.IS_READ_ONLY === "true"
+            }));
+          '
 
           if [ -n "$ARTIFACT_KEY" ]; then
             openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/opencode.patch -out /tmp/opencode.patch.enc -pass env:ARTIFACT_KEY
@@ -373,6 +433,98 @@ jobs:
             openssl enc -aes-256-cbc -pbkdf2 -salt -in /tmp/diag.txt -out /tmp/diag.txt.enc -pass env:ARTIFACT_KEY
             rm -f /tmp/opencode.patch /tmp/final.txt /tmp/diag.txt
           fi
+
+      - name: Auto-Create Pull Request (Optional)
+        if: github.event.inputs.create_pr == 'true' && github.event.inputs.read_only != 'true' && github.event.inputs.mode != 'research'
+        working-directory: /tmp/work
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          TARGET_REPO: ${{ github.event.inputs.target_repo }}
+          TARGET_BRANCH: ${{ github.event.inputs.target_branch }}
+          PR_TITLE_INPUT: ${{ github.event.inputs.pr_title }}
+          PROMPT_INPUT: ${{ github.event.inputs.prompt }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [ -z "$GH_PAT" ]; then
+            echo '{"pr_url":"","pr_number":null,"branch_name":"","pr_error":"GH_PAT secret is required for create_pr"}' > /tmp/pr-result.json
+            exit 0
+          fi
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo '{"pr_url":"","pr_number":null,"branch_name":"","pr_error":"No file changes produced by OpenCode"}' > /tmp/pr-result.json
+            exit 0
+          fi
+
+          BRANCH_NAME="ai/opencode-${RUN_ID}"
+          git config user.name "OpenCode Cloud Bot"
+          git config user.email "opencode-bot@users.noreply.github.com"
+          git checkout -b "$BRANCH_NAME"
+          git add -A
+
+          COMMIT_TITLE="$(node -e '
+            const raw = (process.env.PR_TITLE_INPUT || process.env.PROMPT_INPUT || "Automated OpenCode update").replace(/\s+/g, " ").trim();
+            const clean = raw.length > 72 ? raw.slice(0, 69) + "..." : raw;
+            process.stdout.write(clean);
+          ')"
+
+          git commit -m "ai: ${COMMIT_TITLE}"
+          git remote set-url origin "https://x-access-token:${GH_PAT}@github.com/${TARGET_REPO}.git"
+
+          if ! git push -u origin "$BRANCH_NAME" > /tmp/git-push.log 2>&1; then
+            PUSH_ERR="$(tail -n 10 /tmp/git-push.log | tr '\n' ' ')"
+            PUSH_ERR="$PUSH_ERR" BRANCH_NAME="$BRANCH_NAME" node -e '
+              const fs = require("fs");
+              fs.writeFileSync("/tmp/pr-result.json", JSON.stringify({
+                pr_url: "",
+                pr_number: null,
+                branch_name: process.env.BRANCH_NAME,
+                pr_error: "git push failed: " + (process.env.PUSH_ERR || "unknown error")
+              }));
+            '
+            exit 0
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const summary = fs.existsSync("/tmp/run-summary.txt")
+              ? fs.readFileSync("/tmp/run-summary.txt", "utf8").trim().slice(0, 6000)
+              : "";
+            const meta = fs.existsSync("/tmp/run-meta.json")
+              ? JSON.parse(fs.readFileSync("/tmp/run-meta.json", "utf8"))
+              : {};
+            const body = [
+              "## Automated Pull Request (OpenCode Cloud Runner)",
+              "",
+              `- **Run ID:** \`${process.env.RUN_ID}\``,
+              `- **Model:** \`${meta.model || "unknown"}\``,
+              `- **Verification Gate:** \`${meta.verify_status || "skipped"}\``,
+              "",
+              "### Summary",
+              summary || "_No summary text returned._"
+            ].join("\n");
+            fs.writeFileSync("/tmp/pr-body.md", body);
+          '
+
+          PR_URL="$(gh pr create \
+            --repo "$TARGET_REPO" \
+            --base "$TARGET_BRANCH" \
+            --head "$BRANCH_NAME" \
+            --title "$COMMIT_TITLE" \
+            --body-file /tmp/pr-body.md 2> /tmp/pr-create.err || true)"
+
+          PR_URL="$PR_URL" BRANCH_NAME="$BRANCH_NAME" node -e '
+            const fs = require("fs");
+            const url = (process.env.PR_URL || "").trim();
+            const match = url.match(/\/pull\/(\d+)/);
+            const err = fs.existsSync("/tmp/pr-create.err") ? fs.readFileSync("/tmp/pr-create.err", "utf8").trim() : "";
+            fs.writeFileSync("/tmp/pr-result.json", JSON.stringify({
+              pr_url: url,
+              pr_number: match ? Number(match[1]) : null,
+              branch_name: process.env.BRANCH_NAME,
+              pr_error: url ? "" : (err || "gh pr create failed")
+            }));
+          '
 
       - name: Upload Patch Artifact
         uses: actions/upload-artifact@v4
@@ -383,6 +535,67 @@ jobs:
             /tmp/final.txt*
             /tmp/diag.txt*
           retention-days: 1
+
+      - name: Notify Webhook (n8n / Custom)
+        if: always() && github.event.inputs.webhook_url != ''
+        env:
+          WEBHOOK_URL: ${{ github.event.inputs.webhook_url }}
+          WEBHOOK_SECRET: ${{ github.event.inputs.webhook_secret }}
+          META_JSON: ${{ github.event.inputs.meta_json }}
+          TARGET_REPO: ${{ github.event.inputs.target_repo }}
+          TARGET_BRANCH: ${{ github.event.inputs.target_branch }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const readJson = (p, fallback) => {
+              try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return fallback; }
+            };
+            const runMeta = readJson("/tmp/run-meta.json", {});
+            const prResult = readJson("/tmp/pr-result.json", {});
+            let passthroughMeta = {};
+            try {
+              if (process.env.META_JSON && process.env.META_JSON.trim()) {
+                passthroughMeta = JSON.parse(process.env.META_JSON);
+              }
+            } catch {
+              passthroughMeta = { raw: process.env.META_JSON };
+            }
+            const summaryRaw = fs.existsSync("/tmp/run-summary.txt")
+              ? fs.readFileSync("/tmp/run-summary.txt", "utf8").trim()
+              : "";
+            const payload = {
+              event: "opencode_run_completed",
+              status: process.env.JOB_STATUS || "unknown",
+              run_id: process.env.RUN_ID,
+              run_url: process.env.RUN_URL,
+              target_repo: process.env.TARGET_REPO,
+              target_branch: process.env.TARGET_BRANCH,
+              model: runMeta.model || "",
+              verify_status: runMeta.verify_status || "skipped",
+              read_only: Boolean(runMeta.read_only),
+              changed_files: Array.isArray(runMeta.changed_files) ? runMeta.changed_files.slice(0, 30) : [],
+              pr_url: prResult.pr_url || "",
+              pr_number: prResult.pr_number || null,
+              branch_name: prResult.branch_name || "",
+              pr_error: prResult.pr_error || "",
+              summary: summaryRaw.slice(0, 3200),
+              meta: passthroughMeta
+            };
+            fs.writeFileSync("/tmp/webhook-payload.json", JSON.stringify(payload));
+          '
+          if [ -n "$WEBHOOK_SECRET" ]; then
+            curl -fsS -X POST "$WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -H "X-Runner-Secret: ${WEBHOOK_SECRET}" \
+              --data-binary @/tmp/webhook-payload.json >/dev/null 2>&1 || echo "Webhook notification failed"
+          else
+            curl -fsS -X POST "$WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              --data-binary @/tmp/webhook-payload.json >/dev/null 2>&1 || echo "Webhook notification failed"
+          fi
 
       - name: Notify Completion via ntfy
         if: always() && github.event.inputs.notify_topic != ''

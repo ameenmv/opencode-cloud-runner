@@ -1,0 +1,80 @@
+{
+  "name": "02 - OpenCode Runner Callback -> Telegram (PR + Merge Buttons)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "opencode-callback",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "callback-webhook",
+      "name": "OpenCode Callback Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -520,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const EXPECTED_SECRET = $env.RUNNER_WEBHOOK_SECRET || 'change-me-strong-secret';\nconst TELEGRAM_BOT_TOKEN = $env.TELEGRAM_BOT_TOKEN || 'REPLACE_WITH_TELEGRAM_BOT_TOKEN';\nconst FALLBACK_CHAT_ID = $env.ALLOWED_TELEGRAM_USER_ID || 'REPLACE_WITH_YOUR_TELEGRAM_ID';\n\nconst item = $input.first().json;\nconst headers = item.headers || {};\nconst receivedSecret = headers['x-runner-secret'] || headers['X-Runner-Secret'] || '';\n\nif (EXPECTED_SECRET && receivedSecret !== EXPECTED_SECRET) {\n  return [];\n}\n\nconst body = item.body || item;\nconst chatId = String(body.meta?.chat_id || FALLBACK_CHAT_ID);\n\nconst statusIcon = body.pr_url\n  ? '🚀'\n  : (body.status === 'success' ? '✅' : '⚠️');\n\nconst verifyIcon = body.verify_status === 'pass'\n  ? '✅ PASS'\n  : (body.verify_status === 'fail' ? '❌ FAIL' : '⏭️ skipped');\n\nconst filesList = Array.isArray(body.changed_files) && body.changed_files.length\n  ? '\\n📁 Files (' + body.changed_files.length + '):\\n' + body.changed_files.slice(0, 8).join('\\n')\n  : '';\n\nconst summarySnippet = (body.summary || 'No summary returned.').slice(0, 1400);\n\nconst lines = [\n  `${statusIcon} OpenCode Run Finished`,\n  `📦 Repo: ${body.target_repo} (${body.target_branch})`,\n  `🤖 Model: ${body.model || 'auto'}`,\n  `🧪 Verify: ${verifyIcon}`\n];\n\nif (body.pr_url) {\n  lines.push(`🔀 PR #${body.pr_number}: ${body.pr_url}`);\n} else if (body.pr_error) {\n  lines.push(`ℹ️ PR Note: ${body.pr_error}`);\n}\n\nlines.push(filesList);\nlines.push(`\\n📝 Summary:\\n${summarySnippet}`);\n\nconst keyboard = [];\nif (body.pr_url && body.pr_number) {\n  keyboard.push([\n    { text: '🔗 Open PR', url: body.pr_url },\n    { text: '✅ Merge PR', callback_data: `merge|${body.target_repo}|${body.pr_number}` },\n    { text: '🗑️ Close', callback_data: `close|${body.target_repo}|${body.pr_number}` }\n  ]);\n}\nif (body.run_url) {\n  keyboard.push([\n    { text: '📋 View GitHub Actions Run', url: body.run_url }\n  ]);\n}\n\nreturn [{\n  json: {\n    TELEGRAM_BOT_TOKEN,\n    payload: {\n      chat_id: chatId,\n      text: lines.join('\\n').slice(0, 4000),\n      reply_markup: keyboard.length ? { inline_keyboard: keyboard } : undefined\n    }\n  }\n}];"
+      },
+      "id": "format-telegram-card",
+      "name": "Verify Secret & Format Telegram Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $json.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {}
+      },
+      "id": "send-pr-card",
+      "name": "Send PR Card to Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        40,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "OpenCode Callback Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Secret & Format Telegram Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Secret & Format Telegram Card": {
+      "main": [
+        [
+          {
+            "node": "Send PR Card to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
