@@ -6,6 +6,8 @@ on:
     - cron: "*/10 * * * *"
     # Morning Daily Briefing at 9:00 AM Cairo (07:00 UTC)
     - cron: "0 7 * * *"
+    # Daily AI & Tech Trend Digest at 8:00 PM Cairo (18:00 UTC)
+    - cron: "0 18 * * *"
   workflow_dispatch:
 
 jobs:
@@ -27,3 +29,8 @@ jobs:
         if: github.event.schedule == '0 7 * * *'
         run: |
           curl -fsS -X POST "https://ameeenmv.cloud.run/cron/daily-briefing" --max-time 25 || true
+
+      - name: Send Daily AI & Tech Trend Digest (8 PM Cairo / 18:00 UTC)
+        if: github.event.schedule == '0 18 * * *'
+        run: |
+          curl -fsS -X POST "https://ameeenmv.cloud.run/cron/daily-trends" --max-time 45 || true
