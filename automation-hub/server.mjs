@@ -58,13 +58,19 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+let lastGroqError = '';
+
 async function tgApi(token, method, body) {
   const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return res.json().catch(() => ({}));
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json?.ok === false) {
+    console.error(`Telegram API error (${method}, HTTP ${res.status}):`, JSON.stringify(json).slice(0, 300));
+  }
+  return json;
 }
 
 async function ghApi(pat, method, path, body) {
@@ -85,22 +91,49 @@ async function ghApi(pat, method, path, body) {
   return { ok: res.ok, status: res.status, data: json, raw: text };
 }
 
-async function groqChat(apiKey, messages, { jsonMode = false, temperature = 0.2, model = 'llama-3.3-70b-versatile' } = {}) {
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      temperature,
-      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
-      messages,
-    }),
-  });
-  const json = await res.json();
-  return json?.choices?.[0]?.message?.content || '';
+async function groqChat(apiKey, messages, { jsonMode = false, temperature = 0.2, model = 'openai/gpt-oss-120b' } = {}) {
+  if (!apiKey || !String(apiKey).trim()) {
+    lastGroqError = 'GROQ_API_KEY is missing in Firestore (hub_config/main)';
+    console.error('Groq error:', lastGroqError);
+    return '';
+  }
+
+  const modelsToTry = model === 'openai/gpt-oss-120b'
+    ? ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b']
+    : [model, 'qwen/qwen3.8-27b'];
+
+  for (const m of modelsToTry) {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${String(apiKey).trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: m,
+          temperature,
+          ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+          messages,
+        }),
+        signal: AbortSignal.timeout(25000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.choices?.[0]?.message?.content) {
+        lastGroqError = '';
+        return json.choices[0].message.content;
+      }
+      const errMsg = json?.error?.message || `HTTP ${res.status}`;
+      lastGroqError = `[${m}] HTTP ${res.status}: ${errMsg}`;
+      console.error('Groq API error:', lastGroqError);
+      // Do not retry other models on auth failure
+      if (res.status === 401 || res.status === 403) return '';
+    } catch (err) {
+      lastGroqError = `[${m}] ${err.message}`;
+      console.error('Groq fetch error:', lastGroqError);
+    }
+  }
+  return '';
 }
 
 async function transcribeVoice(cfg, fileId) {
@@ -326,8 +359,15 @@ Routing rules:
   ];
 
   const raw = await groqChat(cfg.GROQ_API_KEY, messages, { jsonMode: true, temperature: 0.15 });
+  if (!raw) {
+    return {
+      action: 'chat',
+      reply_ar: `⚠️ مشكلة في Groq AI (${lastGroqError || 'رد فاضي'}).\nلو المفتاح محتاج تحديث ابعت: /setgroq gsk_...`,
+    };
+  }
   try {
-    return JSON.parse(raw);
+    const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    return JSON.parse(cleaned);
   } catch {
     return { action: 'chat', reply_ar: 'حصلت مشكلة صغيرة في الفهم، جرب تبعتها تاني.' };
   }
@@ -762,6 +802,44 @@ async function handleTelegramUpdate(update) {
     await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'sendMessage', {
       chat_id: chatId,
       text: `✅ ضفت ${rawUrl} لقائمة مراقبة الـ Uptime.`,
+    });
+    return;
+  }
+
+  if (userText === '/diag') {
+    const groqOk = await groqChat(cfg.GROQ_API_KEY, [{ role: 'user', content: 'Reply with OK' }], { temperature: 0 });
+    const lines = [
+      '🩺 تشخيص البوت:',
+      `• Telegram Token: ${cfg.TELEGRAM_BOT_TOKEN ? '✅' : '❌'}`,
+      `• Owner Lock: ${cfg.ALLOWED_TELEGRAM_USER_ID ? '🔒 Locked' : '⚠️ Unlocked'}`,
+      `• Groq API: ${groqOk ? '✅ شغال تمام' : `❌ ${lastGroqError || 'فشل'}`}`,
+      `• GitHub PAT: ${cfg.RUNNER_GH_PAT ? '✅ موجود' : '❌ ناقص'}`,
+    ];
+    await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'sendMessage', { chat_id: chatId, text: lines.join('\n') });
+    return;
+  }
+
+  if (userText.startsWith('/setgroq ')) {
+    const newKey = userText.slice(9).trim();
+    if (update.message?.message_id) {
+      await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'deleteMessage', { chat_id: chatId, message_id: update.message.message_id });
+    }
+    if (!newKey.startsWith('gsk_')) {
+      await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'sendMessage', { chat_id: chatId, text: '❌ مفتاح Groq لازم يبدأ بـ gsk_' });
+      return;
+    }
+    const testReply = await groqChat(newKey, [{ role: 'user', content: 'Say OK' }], { temperature: 0 });
+    if (!testReply) {
+      await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+        chat_id: chatId,
+        text: `❌ المفتاح الجديد مشتغلش (${lastGroqError || 'error'}).`,
+      });
+      return;
+    }
+    await setConfig('GROQ_API_KEY', newKey);
+    await tgApi(cfg.TELEGRAM_BOT_TOKEN, 'sendMessage', {
+      chat_id: chatId,
+      text: '✅ تم تحديث GROQ_API_KEY بنجاح واختباره لايف! (ومسحت رسالتك عشان الأمان). جرب تكلمني دلوقتي!',
     });
     return;
   }
@@ -1479,9 +1557,13 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/webhook/telegram') {
       const update = await readJsonBody(req);
+      try {
+        await handleTelegramUpdate(update);
+      } catch (err) {
+        console.error('Telegram handler error:', err);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
-      handleTelegramUpdate(update).catch((err) => console.error('Telegram handler error:', err));
       return;
     }
 
